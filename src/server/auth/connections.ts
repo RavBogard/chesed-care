@@ -5,7 +5,7 @@
  * taken off the allowlist, or when its refresh token goes unused for its lifetime.
  * Deleting a token row revokes it (tokens are looked up by hash on every use).
  */
-import { and, eq, gt, isNotNull, isNull, lt, notExists, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, lt, notExists, or, sql } from "drizzle-orm";
 import { normalizeEmail, type Actor } from "@/server/access/policy";
 import { authUser, authVerification, oauthAccessToken, oauthClient, oauthConsent, oauthRefreshToken } from "@/server/db/auth-schema";
 import type { Db } from "@/server/db/types";
@@ -55,9 +55,21 @@ export async function disconnectOwnConnections(db: Db, actor: Actor): Promise<vo
   await revokeConnectionsForEmail(db, actor.email);
 }
 
-/** Consent is asked on every authorization, so none is ever kept. */
-export async function forgetConsents(db: Conn): Promise<void> {
-  await db.delete(oauthConsent);
+/**
+ * How long a consent row can be in use. The provider writes one when Allow is pressed and reads it back
+ * in the same request to issue the code, so any row older than this belongs to no flow still running.
+ */
+export const CONSENT_IN_USE_MS = 5 * 60 * 1000;
+
+/**
+ * Consent is asked on every authorization, so none is ever kept: the given person's rows go (all of them,
+ * whatever their age), and everyone's rows that are past CONSENT_IN_USE_MS. Another person's row written a
+ * moment ago is theirs, mid-way through Allow, and is left alone. With no person (a signed-out browser),
+ * only the stale rows go.
+ */
+export async function forgetConsents(db: Conn, userId: string | null, now: Date = new Date()): Promise<void> {
+  const stale = or(lt(oauthConsent.updatedAt, new Date(now.getTime() - CONSENT_IN_USE_MS)), isNull(oauthConsent.userId))!;
+  await db.delete(oauthConsent).where(userId ? or(eq(oauthConsent.userId, userId), stale) : stale);
 }
 
 /**

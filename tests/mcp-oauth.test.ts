@@ -333,6 +333,20 @@ describe("connecting as the signed-in person", () => {
     expect(cookieOnly.headers.get("www-authenticate")).toContain("resource_metadata=");
   });
 
+  it("an expired access token is refused with 401 on both eras", async () => {
+    const { cookie } = await signIn(auth, "owner@example.test");
+    const { tokens } = await connect(auth, cookie);
+    const modern = { jsonrpc: "2.0", id: 2, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } };
+    const modernHeaders = { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" };
+    expect((await rpc(tokens.access_token)).status).toBe(200);
+    expect((await rpc(tokens.access_token, modern, modernHeaders)).status).toBe(200);
+    await db.update(oauthAccessToken).set({ expiresAt: new Date(Date.now() - 1000) });
+    for (const res of [await rpc(tokens.access_token), await rpc(tokens.access_token, modern, modernHeaders)]) {
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toContain("resource_metadata=");
+    }
+  });
+
   it("a connection is its own grant: it does not depend on the browser session it was approved in", async () => {
     const { cookie, sessionId } = await signIn(auth, "owner@example.test");
     const { tokens, clientId } = await connect(auth, cookie);
@@ -497,5 +511,78 @@ describe("connecting as the signed-in person", () => {
     const { tokens } = await connect(auth, cookie);
     expect((await rpc(tokens.access_token, undefined, { origin: "https://evil.test" })).status).toBe(403);
     expect((await rpc(tokens.access_token, undefined, { origin: "https://claude.ai" })).status).toBe(200);
+  });
+});
+
+describe("forgetting consent touches only what is stale or the person's own", () => {
+  const authorizeAs = (clientId: string, cookie: string | null, over: Record<string, string> = {}) => {
+    const u = new URL(`${ORIGIN}/api/auth/oauth2/authorize`);
+    for (const [k, v] of Object.entries({ response_type: "code", client_id: clientId, redirect_uri: CLAUDE_CALLBACK, scope: "care offline_access", state: "s", code_challenge: "a".repeat(43), code_challenge_method: "S256", resource: RESOURCE, ...over })) u.searchParams.set(k, v);
+    return auth.handler(new Request(u, { headers: { ...(cookie ? { cookie } : {}), "sec-fetch-mode": "navigate", accept: "text/html" } }));
+  };
+  /** A consent row as the provider writes it when Allow is pressed, `ageMs` ago. */
+  const plant = async (id: string, clientId: string, userId: string, ageMs = 0) => {
+    const at = new Date(Date.now() - ageMs);
+    await db.insert(oauthConsent).values({ id, clientId, userId, scopes: ["care", "offline_access"], resources: [RESOURCE], createdAt: at, updatedAt: at });
+  };
+  const rows = async () => (await db.select({ id: oauthConsent.id }).from(oauthConsent)).map((r) => r.id).sort();
+
+  it("two people mid-flow: one arriving at authorize, or pressing Allow, leaves the other's approval in progress alone", async () => {
+    await addActor(db, "cantor@example.test", "clergy");
+    const a = await signIn(auth, "owner@example.test");
+    const b = await signIn(auth, "cantor@example.test");
+    const aFlow = await toConsent(auth, a.cookie);
+    const bFlow = await toConsent(auth, b.cookie);
+    // The other person has just pressed Allow: their row exists for the length of their request.
+    await plant("b-in-progress", bFlow.clientId, b.userId);
+    await authorizeAs(aFlow.clientId, a.cookie);
+    expect(await rows()).toEqual(["b-in-progress"]);
+    const done = await connect(auth, a.cookie);
+    expect(done.tokenResponse.status).toBe(200);
+    expect(await rows()).toEqual(["b-in-progress"]);
+    // Their own next arrival at authorize clears it, so they are asked again.
+    const again = new URL((await authorizeAs(bFlow.clientId, b.cookie)).headers.get("location") ?? "", ORIGIN);
+    expect(again.pathname).toBe("/oauth/consent");
+    expect(await rows()).toEqual([]);
+    // And two whole connections at once both finish.
+    const both = await Promise.all([connect(auth, a.cookie), connect(auth, b.cookie)]);
+    expect(both.map((f) => f.tokenResponse.status)).toEqual([200, 200]);
+    expect(await rows()).toEqual([]);
+  });
+
+  it("a stale consent cannot be used: anyone's arrival at authorize, signed in or not, removes it", async () => {
+    await addActor(db, "cantor@example.test", "clergy");
+    const owner = await signIn(auth, "owner@example.test");
+    const cantor = await signIn(auth, "cantor@example.test");
+    const flow = await toConsent(auth, owner.cookie);
+    await plant("stale-1", flow.clientId, owner.userId, 6 * 60 * 1000);
+    await authorizeAs(flow.clientId, null);
+    expect(await rows()).toEqual([]);
+    await plant("stale-2", flow.clientId, owner.userId, 6 * 60 * 1000);
+    await authorizeAs(flow.clientId, cantor.cookie);
+    expect(await rows()).toEqual([]);
+    // Even one written moment ago is gone once its own person arrives: no code without the page.
+    await plant("fresh-own", flow.clientId, owner.userId);
+    const silent = new URL((await authorizeAs(flow.clientId, owner.cookie, { prompt: "none" })).headers.get("location") ?? "", ORIGIN);
+    expect(silent.searchParams.get("code")).toBeNull();
+    expect(silent.searchParams.get("error")).toBe("consent_required");
+    expect(await rows()).toEqual([]);
+  });
+
+  it("a signed-out arrival at authorize deletes nothing but stale rows", async () => {
+    await addActor(db, "cantor@example.test", "clergy");
+    const a = await signIn(auth, "owner@example.test");
+    const b = await signIn(auth, "cantor@example.test");
+    const aFlow = await toConsent(auth, a.cookie);
+    const bFlow = await toConsent(auth, b.cookie);
+    await plant("a-now", aFlow.clientId, a.userId);
+    await plant("b-four-minutes", bFlow.clientId, b.userId, 4 * 60 * 1000);
+    await plant("b-stale", bFlow.clientId, b.userId, 6 * 60 * 1000);
+    const toSignIn = await authorizeAs(aFlow.clientId, null);
+    expect(new URL(toSignIn.headers.get("location") ?? "", ORIGIN).pathname).toBe("/sign-in");
+    expect(await rows()).toEqual(["a-now", "b-four-minutes"]);
+    // A consent submitted with no session forgets nothing but stale rows either.
+    await auth.handler(post("/oauth2/consent", { accept: true, oauth_query: aFlow.oauthQuery }, { origin: ORIGIN }));
+    expect(await rows()).toEqual(["a-now", "b-four-minutes"]);
   });
 });

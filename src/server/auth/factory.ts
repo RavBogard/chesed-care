@@ -1,5 +1,5 @@
 import { betterAuth } from "better-auth";
-import { APIError, createAuthEndpoint, createAuthMiddleware, isAPIError } from "better-auth/api";
+import { APIError, createAuthEndpoint, createAuthMiddleware, getSessionFromCtx, isAPIError } from "better-auth/api";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { getOAuthProviderApi, oauthProvider } from "@better-auth/oauth-provider";
 import { eq } from "drizzle-orm";
@@ -128,6 +128,12 @@ export function createAuth(db: Db, config: AuthConfig) {
     throw new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "This connection has ended." });
   }
 
+  /** The signed-in person behind an auth request, or null. */
+  async function sessionUserId(ctx: Parameters<typeof getSessionFromCtx>[0]): Promise<string | null> {
+    const session = ctx.context.session ?? (await getSessionFromCtx(ctx));
+    return session?.user.id ?? null;
+  }
+
   return betterAuth({
     appName: "CRC Care",
     baseURL: config.origin,
@@ -157,9 +163,11 @@ export function createAuth(db: Db, config: AuthConfig) {
         // introspection, userinfo, end-session) do not exist here.
         if (!OAUTH_ENDPOINTS.includes(path)) throw new APIError("NOT_FOUND");
         // Consent is asked on every authorization. The provider would remember an approval and skip the
-        // page next time, so whenever a browser arrives at authorize nothing remembered is left. (The
-        // provider also runs authorize internally, after sign-in and after Allow: those are other requests.)
-        if (path === "/oauth2/authorize" && ctx.request && new URL(ctx.request.url).pathname.endsWith("/oauth2/authorize")) await forgetConsents(db);
+        // page next time, so whenever a browser arrives at authorize nothing remembered of that person is
+        // left, nor anyone's stale rows. Another person's row from a moment ago is their Allow in progress
+        // and is not touched. (The provider also runs authorize internally, after sign-in and after Allow:
+        // those are other requests.)
+        if (path === "/oauth2/authorize" && ctx.request && new URL(ctx.request.url).pathname.endsWith("/oauth2/authorize")) await forgetConsents(db, await sessionUserId(ctx));
         if (path === "/oauth2/token" && (ctx.body as Record<string, unknown> | undefined)?.grant_type === "refresh_token") {
           await refuseRefreshForRemovedPerson(ctx as unknown as Parameters<typeof getOAuthProviderApi>[0], (ctx.body as Record<string, unknown>).refresh_token);
         }
@@ -177,7 +185,8 @@ export function createAuth(db: Db, config: AuthConfig) {
       after: createAuthMiddleware(async (ctx) => {
         // A connection is its own grant, not tied to the browser session it was approved in.
         if (ctx.path === "/oauth2/token") await detachTokensFromSessions(db);
-        if (ctx.path === "/oauth2/consent") await forgetConsents(db);
+        // The approval just used is the signed-in person's; theirs go, and anyone's stale rows.
+        if (ctx.path === "/oauth2/consent") await forgetConsents(db, await sessionUserId(ctx));
       }),
     },
     databaseHooks: {

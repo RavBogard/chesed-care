@@ -1,12 +1,17 @@
 import { getDb } from "@/server/db/client";
 import { appOrigin } from "@/server/env";
 import { bearerChallenge } from "@/server/mcp/oauth-policy";
-import { answerRpc, protocolHeaderAccepted, SUPPORTED_VERSIONS } from "@/server/mcp/transport";
+import { decideEra } from "@/server/mcp/era";
+import { answerRpc, protocolHeaderAccepted, rpcError, SUPPORTED_VERSIONS, type Rpc } from "@/server/mcp/transport";
 import { getConnectorViewer } from "@/server/mcp/viewer";
 import { getSalesforce } from "@/server/salesforce";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// Stated, not left to the platform default, and set to that default (300 seconds on Vercel with fluid compute,
+// which this route had before it was stated). A read tool answers "try again" after TOOL_DEADLINE_MS
+// (src/server/mcp/guard.ts); a writing tool runs to the end under this limit.
+export const maxDuration = 300;
 
 const MAX_BODY_BYTES = 64 * 1024;
 // A browser page may not call this endpoint: an Origin, when sent, must be ours or Claude's.
@@ -38,6 +43,16 @@ async function readCapped(request: Request, max: number): Promise<string | null>
 
 /** The Claude connector: one JSON-RPC request per POST, as the person the bearer token belongs to. */
 export async function POST(request: Request): Promise<Response> {
+  try {
+    return await answer(request);
+  } catch (error) {
+    // Nothing of the failure goes back (no message, no stack): the database or the token store, most likely.
+    console.error("Connector request failed", error instanceof Error ? error.name : "unknown");
+    return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } }, 500);
+  }
+}
+
+async function answer(request: Request): Promise<Response> {
   const origin = appOrigin();
   const from = request.headers.get("origin");
   if (from !== null && from !== origin && !CLAUDE_ORIGINS.includes(from)) return refuse(403, "Forbidden");
@@ -61,17 +76,32 @@ export async function POST(request: Request): Promise<Response> {
   } catch {
     return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
   }
-  const version = request.headers.get("mcp-protocol-version");
-  const initialize = !!body && typeof body === "object" && (body as Record<string, unknown>).method === "initialize";
-  if (version !== null && !initialize && !protocolHeaderAccepted(version)) {
-    return refuse(400, `Unsupported MCP-Protocol-Version (supported: ${SUPPORTED_VERSIONS.join(", ")} or later).`);
+  // Everything above is the same for both eras: the origin, the size cap and the bearer check come first.
+  const era = decideEra(request.headers, body);
+  const id = body && typeof body === "object" ? (body as Record<string, unknown>).id : null;
+  if ("refusal" in era) return json(rpcError(id, era.refusal.code, era.refusal.message, era.refusal.data), 400);
+  if (era.era === "legacy") {
+    const version = request.headers.get("mcp-protocol-version");
+    const initialize = !!body && typeof body === "object" && (body as Record<string, unknown>).method === "initialize";
+    if (version !== null && !initialize && !protocolHeaderAccepted(version)) {
+      return refuse(400, `Unsupported MCP-Protocol-Version (supported: ${SUPPORTED_VERSIONS.join(", ")} or later).`);
+    }
   }
 
-  const reply = await answerRpc(body, { db: getDb(), sf: getSalesforce, now: new Date(), actor: viewer.actor });
-  return reply ? json(reply, 200) : new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
+  const reply = await answerRpc(body, { db: getDb(), sf: getSalesforce, now: new Date(), actor: viewer.actor }, undefined, era.era);
+  if (!reply) return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
+  return json(reply, era.era === "modern" ? modernStatus(reply) : 200);
 }
 
-const notAllowed = () => new Response(null, { status: 405, headers: { allow: "POST" } });
+/** 2026-07-28 puts JSON-RPC errors on HTTP statuses: an unknown method is 404, a malformed request 400. */
+function modernStatus(reply: Rpc): number {
+  if (!("error" in reply)) return 200;
+  if (reply.error.code === -32601) return 404;
+  if (reply.error.code === -32600) return 400;
+  return 200;
+}
+
+const notAllowed = () => new Response(null, { status: 405, headers: { allow: "POST", "cache-control": "no-store" } });
 // Stateless: there is no stream to open and no session to end.
 export const GET = notAllowed;
 export const DELETE = notAllowed;
